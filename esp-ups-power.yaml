@@ -1,0 +1,739 @@
+substitutions:
+  i2c_sda: GPIO12
+  i2c_scl: GPIO13
+  current_dir: "-1"   # Полярность шунта: "1" или "-1" (меняет знак тока, мощности и емкости) в зависимости от того как мы его запаяли в схему
+  charge_efficiency: "0.85"   # КПД заряда свинцового АКБ (85%)    
+  
+esphome:
+  name: esp-ups-power
+  friendly_name: ESP UPS-Power
+  platformio_options:
+    board_build.ldscript: eagle.flash.512k.ld
+    build_flags:
+      - -Os
+  on_boot:
+    priority: -100 # Выполняем ПОСЛЕ запуска Wi-Fi и инициализации всех компонентов
+    then:
+      - lambda: |-
+          if (id(g_mqtt_port) <= 0 || id(g_mqtt_port) > 65535) {
+            id(g_mqtt_port) = 1883;
+          }
+          id(mqtt_broker_input).publish_state(id(g_mqtt_broker));
+          id(mqtt_user_input).publish_state(id(g_mqtt_user));
+          id(mqtt_pass_input).publish_state(id(g_mqtt_pass));
+          id(mqtt_port_input).publish_state(id(g_mqtt_port));
+          id(mqtt_topic_prefix_input).publish_state(id(g_mqtt_topic_prefix));
+          id(current_cutoff_input).publish_state(id(g_current_cutoff));
+          id(max_capacity_input).publish_state(id(g_max_capacity));
+          // Запускаем MQTT только если адрес брокера уже задан пользователем
+          if (id(g_mqtt_broker).length() > 0 && id(g_mqtt_broker) != "0.0.0.0") {
+            id(mqtt_client).set_broker_address(id(g_mqtt_broker));
+            id(mqtt_client).set_broker_port((uint16_t)id(g_mqtt_port));
+            id(mqtt_client).set_username(id(g_mqtt_user).c_str());
+            id(mqtt_client).set_password(id(g_mqtt_pass).c_str());
+            id(mqtt_client).set_topic_prefix(id(g_mqtt_topic_prefix).c_str(), "");
+            id(mqtt_client).enable();
+          }
+
+esp8266:
+  board: esp01
+  restore_from_flash: true
+
+preferences:
+  flash_write_interval: never # автосохраниени отключаем чтобы не задалбывать FLASH память. То что нужно сохранять в FLASH сохраняем по нажатию кнопки "Save setting" или программно (при калибровке)
+
+logger:
+  level: WARN # Снижаем нагрузку на RAM и UART
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Esp-UPS"
+    password: "dRNELDxBbwmR"
+
+# при отключени экономит 17 КБ - для платы на 512 кб это значительно!
+# captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  include_internal: true
+  sorting_groups:
+    - id: grp_sensors
+      name: "Sensor and Control"
+      sorting_weight: 10
+    - id: grp_lamp
+      name: "LED indicators"
+      sorting_weight: 20
+    - id: grp_mqtt
+      name: "Setting"
+      sorting_weight: 30
+
+i2c:
+  - id: bus_a
+    sda: ${i2c_sda}
+    scl: ${i2c_scl}
+    scan: false # Ускоряет загрузку и экономит немного памяти
+
+globals:
+  - id: work_time
+    type: long
+    initial_value: '0'
+  - id: capacity
+    type: float
+    initial_value: '0'
+  - id: time_on_mains
+    type: unsigned long
+    initial_value: '0'
+  - id: time_on_battery
+    type: unsigned long
+    initial_value: '0'
+  - id: time_current_cycle
+    type: unsigned long
+    initial_value: '0'
+
+  - id: g_max_capacity
+    type: float
+    restore_value: true
+    initial_value: '26000.0'
+
+  - id: g_current_cutoff
+    type: float
+    restore_value: true
+    initial_value: '110.0'
+    
+  - id: avg_discharge_power
+    type: float
+    initial_value: '0.0'
+    
+  - id: state_restored
+    type: bool
+    initial_value: 'false'
+  
+  - id: is_calibrating
+    type: bool
+    initial_value: 'false'    
+  
+  - id: g_mqtt_broker
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 32 #64
+    initial_value: '""' # Пусто при первом запуске, чтобы не стучаться на левый IP
+
+  - id: g_mqtt_user
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 20 #32
+    initial_value: '""'
+
+  - id: g_mqtt_pass
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 20 #32
+    initial_value: '""'
+
+  - id: g_mqtt_port
+    type: int
+    restore_value: true
+    initial_value: '1883'
+
+  - id: g_mqtt_topic_prefix
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 20 #32
+    initial_value: '"easypower"'
+
+mqtt:
+  id: mqtt_client
+  topic_prefix: easypower
+  discovery: false
+  broker: 0.0.0.0
+  port: 1883
+  username: user
+  password: passwd123
+  enable_on_boot: false
+  log_topic: null
+  on_connect:
+    - logger.log:
+        level: WARN
+        format: "MQTT Connected"
+    - delay: 5s   # Ждем 5 секунд, пока брокер пришлет retained-сообщение (если оно есть)
+    - lambda: |-
+        if (!id(state_restored)) {
+          id(state_restored) = true;
+          ESP_LOGW("mqtt_restore", "No backup found on broker. Starting fresh!");
+        }
+  on_json_message:
+    - topic: easypower/state_backup   # Здесь lambda не принимает - поэтому задаем статически
+      then:
+        - lambda: |-
+            // Восстанавливаем значения ТОЛЬКО один раз после старта платы
+            if (!id(state_restored)) {
+              if (x["capacity"].is<float>()) id(capacity) = x["capacity"].as<float>();
+              if (x["work_time"].is<long>()) id(work_time) = x["work_time"].as<long>();
+              if (x["time_mains"].is<unsigned long>()) id(time_on_mains) = x["time_mains"].as<unsigned long>();
+              if (x["time_battery"].is<unsigned long>()) id(time_on_battery) = x["time_battery"].as<unsigned long>();
+              
+              id(state_restored) = true;
+              ESP_LOGW("mqtt_restore", "Counters restored from MQTT!");
+            }
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          id(time_current_cycle) += 1;
+          if (id(power_220_in).state) {
+            id(time_on_mains) += 1;
+          } else {
+            id(time_on_battery) += 1;
+          }
+  # Периодически обновляем внутренний статус полей (без записи во flash и без отправки в MQTT),
+  # чтобы новый скрипт web_server v3 (xr=3) сам отрисовал их в любом браузере
+  - interval: 5s
+    then:
+      - lambda: |-
+          id(mqtt_broker_input).publish_state(id(mqtt_broker_input).state);
+          id(mqtt_user_input).publish_state(id(mqtt_user_input).state);
+          id(mqtt_pass_input).publish_state(id(mqtt_pass_input).state);
+          id(mqtt_port_input).publish_state(id(mqtt_port_input).state);
+          id(mqtt_topic_prefix_input).publish_state(id(mqtt_topic_prefix_input).state);
+          id(current_cutoff_input).publish_state(id(current_cutoff_input).state);
+          id(max_capacity_input).publish_state(id(max_capacity_input).state);
+
+  # Раз в 30 секунд сохраняем бекап счетчиков на брокер (retain: true)
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(mqtt_client).is_connected() && id(state_restored);'
+          then:
+            # - mqtt.publish_json:
+            - mqtt.publish:
+                topic: easypower/state_backup   # Здесь lambda нормально работает, по поскольку она не работает в mqtt-on_json_message то здесь тоже применяем статику, иначе будет писать/читать в разные места
+                # topic: !lambda 'return id(g_mqtt_topic_prefix) + "/state_backup";'
+                retain: true
+                # payload: |-
+                  # root["capacity"] = id(capacity);
+                  # root["work_time"] = id(work_time);
+                  # root["time_mains"] = id(time_on_mains);
+                  # root["time_battery"] = id(time_on_battery);
+                payload: !lambda |-
+                  char buf[128];
+                  snprintf(buf, sizeof(buf),
+                           "{\"capacity\":%.2f,\"work_time\":%ld,\"time_mains\":%lu,\"time_battery\":%lu}",
+                           id(capacity), id(work_time), id(time_on_mains), id(time_on_battery));
+                  return {buf};
+                  
+switch:
+  - platform: gpio
+    name: "Relay lamp"
+    pin: GPIO16
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 1
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO5
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    name: "Power 220 in"
+    id: power_220_in 
+    filters:
+      - delayed_on: 100ms
+      - delayed_off: 100ms
+    on_press:
+      - lambda: 'id(time_current_cycle) = 0;'
+    on_release:
+      - lambda: |-
+          id(time_current_cycle) = 0;
+          // Если свет пропал посреди недозаряженного цикла — отменяем калибровку
+          id(is_calibrating) = false;
+    web_server:
+      sorting_group_id: grp_lamp
+      sorting_weight: 1
+
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    name: "Out 12V"
+    id: out_12v_sensor
+    filters:
+      - delayed_on: 100ms
+      - delayed_off: 100ms
+    on_release:
+      - logger.log:
+          level: WARN
+          format: "12V OUT lost! Disabling WiFi & MQTT to save battery..."
+      - lambda: |-
+          id(capacity) = 0.0;
+          id(avg_discharge_power) = 0.0;
+          id(is_calibrating) = true; // АКБ разряжен до дна — включаем калибровку!
+          id(mqtt_client).disable();
+          WiFi.disconnect(true);
+          WiFi.mode(WIFI_OFF);
+          WiFi.forceSleepBegin();
+          delay(1);
+    on_press:
+      - logger.log:
+          level: WARN
+          format: "12V OUT restored! Waking up WiFi..."
+      - lambda: |-
+          WiFi.forceSleepWake();
+          delay(1);
+          WiFi.mode(WIFI_STA);
+          WiFi.begin();
+      - delay: 5s
+      - lambda: |-
+          if (id(g_mqtt_broker).length() > 0 && id(g_mqtt_broker) != "0.0.0.0") {
+            id(mqtt_client).enable();
+          }
+    web_server:
+      sorting_group_id: grp_lamp
+      sorting_weight: 2
+
+  - platform: gpio
+    pin:
+      number: GPIO14
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    name: "Charge"
+    filters:
+      - delayed_on: 100ms
+      - delayed_off: 5s
+    web_server:
+      sorting_group_id: grp_lamp
+      sorting_weight: 3
+
+sensor:
+  # - platform: uptime
+    # name: Uptime Sensor
+    # id: uptime_sensor
+    # update_interval: 5s
+    # web_server:
+      # sorting_group_id: grp_sensors
+      # sorting_weight: 9
+
+  - platform: ina219
+    address: 0x40
+    shunt_resistance: 0.1 ohm
+    max_voltage: 32.0V
+    max_current: 3.2A
+    update_interval: 1s
+    current:
+      name: "INA219 Current"
+      id: ina_cur
+      filters:
+        - multiply: ${current_dir}   # Разворачивает знак тока в веб-интерфейсе
+      web_server:
+        sorting_group_id: grp_sensors
+        sorting_weight: 3
+      on_value:
+        then:
+          - lambda: |-
+              static unsigned long last_time = 0;
+              unsigned long now = millis();
+              if (last_time == 0) {
+                last_time = now;
+                return;
+              }
+              unsigned long duration = now - last_time;
+              last_time = now;
+              
+              float cur = id(ina_cur).state * 1000.0;
+              float volt = floor(id(ina_bus).state * 100.0) / 100.0;
+              if (volt == 0) return;
+              // Если ток упал ниже порога отсечки (зарядка или разрядка окончены)
+              if (fabs(cur) < id(g_current_cutoff)) {
+                // Проверяем: если мы в режиме калибровки, от сети 220 В и набрали адекватную емкость (> 5000 мВт*ч)
+                if (id(is_calibrating) && id(power_220_in).state && id(capacity) > 5000.0) {
+                  id(g_max_capacity) = id(capacity);
+                  id(max_capacity_input).publish_state(id(g_max_capacity));
+                  global_preferences->sync(); // Пишем во Flash ровно 1 раз!
+                  id(is_calibrating) = false; // Сразу сбрасываем флаг
+                  ESP_LOGW("ups_cal", "Calibration done! New Max Capacity: %.1f mWh", id(g_max_capacity));
+                }
+                return;
+              }
+              // Считаем энергию: при заряде (cur > 0) умножаем на КПД, при разряде (cur < 0) берем 100%
+              float eff = (cur > 0) ? ${charge_efficiency} : 1.0;
+              float cap = (volt * cur * duration / 1000.0 / 3600.0) * eff;
+              id(capacity) += cap;
+              // Ограничиваем только снизу (не уходим в минус), сверху потолка нет!
+              if (id(capacity) < 0.0) {
+                id(capacity) = 0.0;
+              }
+              id(work_time) += duration;
+              // Сглаживание мощности для прогноза времени при разряде
+              float pwr_mw = fabs(volt * cur);
+              if (cur < 0) {
+                if (id(avg_discharge_power) <= 0.1) {
+                  id(avg_discharge_power) = pwr_mw;
+                } else {
+                  id(avg_discharge_power) = id(avg_discharge_power) * 0.95 + pwr_mw * 0.05;
+                }
+              }
+          - if:
+              condition:
+                lambda: 'return fabs(id(ina_cur).state * 1000.0) >= id(g_current_cutoff) && id(mqtt_client).is_connected();'
+              then:
+                - mqtt.publish_json:
+                    topic: !lambda 'return id(g_mqtt_topic_prefix) + "/metrics";'
+                    payload: |-
+                      root["current"] = id(ina_cur).state * 1000.0;
+                      root["voltage"] = floor(id(ina_bus).state * 100.0) / 100.0;
+                      root["power"] = id(ina_cur).state * 1000.0 * id(ina_bus).state;
+                      root["capacity"] = id(capacity);
+                      root["work_time"] = id(work_time);
+                      root["time_mains"] = id(time_on_mains);
+                      root["time_battery"] = id(time_on_battery);
+    power:
+      name: "INA219 Power"
+      id: ina_power
+      # filters:
+        # - multiply: ${current_dir}   # Разворачивает знак мощности в веб-интерфейсе
+      web_server:
+        sorting_group_id: grp_sensors
+        sorting_weight: 4
+    bus_voltage:
+      name: "INA219 Bus Voltage"
+      id: ina_bus
+      web_server:
+        sorting_group_id: grp_sensors
+        sorting_weight: 5
+    # shunt_voltage:
+      # name: "INA219 Shunt Voltage"
+      # id: ina_shunt
+      # filters:
+        # - multiply: ${current_dir}   # Разворачивает знак в веб-интерфейсе
+      #internal: true # Скрываем техническое падение на шунте, чтобы не засорять интерфейс
+
+  - platform: template
+    name: "Battery Capacity"
+    id: bat_capacity_sensor
+    unit_of_measurement: "mWh"
+    accuracy_decimals: 2
+    icon: mdi:battery-charging
+    update_interval: 2s
+    lambda: |-
+      return id(capacity);
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 6
+
+  - platform: template
+    name: "Battery Level"
+    id: bat_level_sensor
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    icon: mdi:battery-70
+    update_interval: 2s
+    lambda: |-
+      if (id(g_max_capacity) <= 0) return 0.0;
+      float pct = (id(capacity) / id(g_max_capacity)) * 100.0;
+      return std::min(100.0f, std::max(0.0f, pct));
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 7
+
+    # - platform: template
+    # name: "UPS Work Time"
+    # id: ups_work_time_sensor
+    # unit_of_measurement: "min"
+    # accuracy_decimals: 1
+    # icon: mdi:timer-outline
+    # update_interval: 2s
+    # lambda: |-
+      # // Переводим миллисекунды из work_time в минуты
+      # return id(work_time) / 60000.0;
+    # web_server:
+      # sorting_group_id: grp_sensors
+      # sorting_weight: 7
+
+text_sensor:
+  - platform: template
+    name: "Time on Mains"
+    id: mains_time_text
+    icon: mdi:transmission-tower
+    update_interval: 2s
+    lambda: |-
+      unsigned long s = id(time_on_mains);
+      int days = s / 86400;
+      int hours = (s % 86400) / 3600;
+      int mins = (s % 3600) / 60;
+      int secs = s % 60;
+      char buf[24];
+      if (days == 0) {
+        snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hours, mins, secs);
+      } else {
+        snprintf(buf, sizeof(buf), "%dд %02d:%02d:%02d", days, hours, mins, secs);
+      }
+      return {buf};
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 8
+
+  - platform: template
+    name: "Time on Battery"
+    id: battery_time_text
+    icon: mdi:battery-clock
+    update_interval: 2s
+    lambda: |-
+      unsigned long s = id(time_on_battery);
+      int days = s / 86400;
+      int hours = (s % 86400) / 3600;
+      int mins = (s % 3600) / 60;
+      int secs = s % 60;
+      char buf[24];
+      if (days == 0) {
+        snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hours, mins, secs);
+      } else {
+        snprintf(buf, sizeof(buf), "%dд %02d:%02d:%02d", days, hours, mins, secs);
+      }
+      return {buf};
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 9
+
+  - platform: template
+    name: "Current Cycle Time"
+    id: current_cycle_time_text
+    icon: mdi:timer-sand
+    update_interval: 2s
+    lambda: |-
+      unsigned long s = id(time_current_cycle);
+      int days = s / 86400;
+      int hours = (s % 86400) / 3600;
+      int mins = (s % 3600) / 60;
+      int secs = s % 60;
+      char buf[24];
+      if (days == 0) {
+        snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hours, mins, secs);
+      } else {
+        snprintf(buf, sizeof(buf), "%dд %02d:%02d:%02d", days, hours, mins, secs);
+      }
+      return {buf};
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 10
+
+  - platform: template
+    name: "Estimated Time Left"
+    id: est_time_left_text
+    icon: mdi:battery-clock-outline
+    update_interval: 5s
+    lambda: |-
+      // Если работаем от сети 220 В — прогноз разряда не актуален
+      if (id(power_220_in).state) {
+        return {"AC Power (Charging/Full)"};
+      }
+      if (id(avg_discharge_power) < 100.0 || id(capacity) <= 0.0) {
+        return {"Calculating..."};
+      }
+      // Делим остаток мВт*ч на среднюю мощность в мВт -> получаем часы, переводим в секунды
+      unsigned long sec_left = (unsigned long)((id(capacity) / id(avg_discharge_power)) * 3600.0);
+      int hours = sec_left / 3600;
+      int mins = (sec_left % 3600) / 60;
+      char buf[20];
+      snprintf(buf, sizeof(buf), "~%dч %02dмин", hours, mins);
+      return {buf};
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 11
+      
+  - platform: template
+    name: "UPS Status"
+    id: ups_status_text
+    icon: mdi:information-outline
+    update_interval: 2s
+    lambda: |-
+      float cur_ma = id(ina_cur).state * 1000.0;
+      // 1. Нет ни 220 В, ни 12 В — батарея высажена до отсечки ИБП
+      if (!id(power_220_in).state && !id(out_12v_sensor).state) {
+        return {"АКБ разряжен (Отсечка 12V)"};
+      }
+      // 2. Нет 220 В, но 12 В есть — работаем от аккумулятора
+      if (!id(power_220_in).state) {
+        return {"Работа от батареи"};
+      }
+      // 3. Есть 220 В и идет активный заряд (ток выше порога отсечки)
+      if (cur_ma >= id(g_current_cutoff)) {
+        if (id(is_calibrating)) {
+          return {"Калибровка емкости (Заряд)"};
+        }
+        return {"Зарядка АКБ"};
+      }
+      // 4. Есть 220 В, ток ниже отсечки — батарея заряжена
+      if (id(is_calibrating)) {
+        return {"Ожидание калибровки"};
+      }
+      return {"От сети (Буферный режим)"};
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 1
+      
+text:
+  - platform: template
+    name: "MQTT topic prefix"
+    id: mqtt_topic_prefix_input
+    mode: text
+    optimistic: true
+    restore_value: false
+    internal: true
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 1
+
+  - platform: template
+    name: "MQTT Server IP"
+    id: mqtt_broker_input
+    mode: text
+    optimistic: true
+    restore_value: false
+    internal: true
+    icon: mdi:ip-network
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 2
+
+  - platform: template
+    name: "MQTT Username"
+    id: mqtt_user_input
+    mode: text
+    optimistic: true
+    restore_value: false
+    internal: true
+    icon: mdi:account-edit
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 3
+
+  - platform: template
+    name: "MQTT Password"
+    id: mqtt_pass_input
+    mode: password
+    optimistic: true
+    restore_value: false
+    internal: true
+    icon: mdi:account-key
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 4
+
+number:
+  - platform: template
+    name: "MQTT Port"
+    id: mqtt_port_input
+    optimistic: true
+    restore_value: false
+    min_value: 1
+    max_value: 65535
+    mode: box
+    step: 1
+    internal: true
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 5
+
+  - platform: template
+    name: "Current Cutoff (mA)"
+    id: current_cutoff_input
+    icon: mdi:current-dc
+    optimistic: true
+    restore_value: false
+    internal: true
+    min_value: 0
+    max_value: 1000
+    step: 5
+    mode: box
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 6
+    on_value:
+      then:
+        - lambda: |-
+            if (!std::isnan((float)x) && (float)x > 0) {
+              id(g_current_cutoff) = (float)x;
+            }
+
+  - platform: template
+    name: "Max Battery Capacity (mWh)"
+    id: max_capacity_input
+    icon: mdi:battery-high
+    optimistic: true
+    restore_value: false
+    internal: true
+    min_value: 1000
+    max_value: 200000
+    step: 500
+    mode: box
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 7
+    on_value:
+      then:
+        - lambda: |-
+            if (!std::isnan((float)x) && (float)x > 0) {
+              id(g_max_capacity) = (float)x;
+            }
+            
+button:
+  - platform: template
+    name: "Save setting"
+    id: mqtt_restart_button
+    web_server:
+      sorting_group_id: grp_mqtt
+      sorting_weight: 8
+    on_press:
+      - lambda: |-
+          if (id(mqtt_broker_input).state.length() > 0 && id(mqtt_port_input).state > 0) {
+            id(g_mqtt_broker) = id(mqtt_broker_input).state;
+            id(g_mqtt_user) = id(mqtt_user_input).state;
+            id(g_mqtt_pass) = id(mqtt_pass_input).state;
+            id(g_mqtt_port) = (int)id(mqtt_port_input).state;
+            id(g_mqtt_topic_prefix) = id(mqtt_topic_prefix_input).state;
+          } else {
+            ESP_LOGE("mqtt_cfg", "Broker IP or Port is empty!");
+          }
+          if (!std::isnan(id(current_cutoff_input).state)) {
+            id(g_current_cutoff) = (float)id(current_cutoff_input).state;
+          }
+          if (!std::isnan(id(max_capacity_input).state) && id(max_capacity_input).state > 0) {
+            id(g_max_capacity) = (float)id(max_capacity_input).state;
+          }
+          global_preferences->sync();
+          ESP_LOGW("cfg", "Settings saved! Rebooting...");
+      - delay: 500ms
+      - lambda: |-
+          App.safe_reboot();
+  - platform: template
+    name: "Reset UPS Counters"
+    id: reset_counters_button
+    icon: mdi:restart
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 12
+    on_press:
+      - lambda: |-
+          //id(capacity) = 0;
+          id(work_time) = 0;
+          id(time_on_mains) = 0;
+          id(time_on_battery) = 0;
+          id(time_current_cycle) = 0;
+          id(state_restored) = true;
+          id(bat_capacity_sensor).update();
+          id(mains_time_text).update();
+          id(battery_time_text).update();
+          id(current_cycle_time_text).update();
+          
