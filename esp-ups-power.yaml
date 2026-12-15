@@ -40,7 +40,7 @@ esp8266:
   restore_from_flash: true
 
 preferences:
-  flash_write_interval: never # автосохраниени отключаем чтобы не задалбывать FLASH память. То что нужно сохранять в FLASH сохраняем по нажатию кнопки "Save setting" или программно (при калибровке)
+  flash_write_interval: never # автосохраниение отключаем чтобы не задалбывать FLASH память. То что нужно сохранять в FLASH сохраняем по нажатию кнопки "Save setting" или программно (при калибровке)
 
 logger:
   level: WARN # Снижаем нагрузку на RAM и UART
@@ -58,6 +58,7 @@ wifi:
 web_server:
   port: 80
   version: 3
+  js_url: "https://cdn.jsdelivr.net/gh/avgreen/esp-ups-power@main/www.js"
   include_internal: true
   sorting_groups:
     - id: grp_sensors
@@ -144,6 +145,10 @@ globals:
     max_restore_data_length: 20 #32
     initial_value: '"easypower"'
 
+  - id: mqtt_subscribed
+    type: bool
+    initial_value: 'false'
+
 mqtt:
   id: mqtt_client
   topic_prefix: easypower
@@ -158,26 +163,31 @@ mqtt:
     - logger.log:
         level: WARN
         format: "MQTT Connected"
+    - lambda: |-
+        if (!id(mqtt_subscribed)) {
+          //std::string backup_topic = id(g_mqtt_topic_prefix) + "/" + get_mac_address() + "/state_backup";
+          std::string backup_topic = id(g_mqtt_topic_prefix) + "/state_backup";
+          
+          id(mqtt_client).subscribe_json(backup_topic, [](const std::string &topic, JsonObject root) {
+        if (!id(state_restored)) {
+              if (root["capacity"].is<float>()) id(capacity) = root["capacity"].as<float>();
+              if (root["work_time"].is<long>()) id(work_time) = root["work_time"].as<long>();
+              if (root["time_mains"].is<unsigned long>()) id(time_on_mains) = root["time_mains"].as<unsigned long>();
+              if (root["time_battery"].is<unsigned long>()) id(time_on_battery) = root["time_battery"].as<unsigned long>();
+              
+          id(state_restored) = true;
+              ESP_LOGW("mqtt_restore", "Restored from %s", topic.c_str());
+        }
+          });
+          
+          id(mqtt_subscribed) = true;
+        }
     - delay: 5s   # Ждем 5 секунд, пока брокер пришлет retained-сообщение (если оно есть)
     - lambda: |-
         if (!id(state_restored)) {
           id(state_restored) = true;
           ESP_LOGW("mqtt_restore", "No backup found on broker. Starting fresh!");
         }
-  on_json_message:
-    - topic: easypower/state_backup   # Здесь lambda не принимает - поэтому задаем статически
-      then:
-        - lambda: |-
-            // Восстанавливаем значения ТОЛЬКО один раз после старта платы
-            if (!id(state_restored)) {
-              if (x["capacity"].is<float>()) id(capacity) = x["capacity"].as<float>();
-              if (x["work_time"].is<long>()) id(work_time) = x["work_time"].as<long>();
-              if (x["time_mains"].is<unsigned long>()) id(time_on_mains) = x["time_mains"].as<unsigned long>();
-              if (x["time_battery"].is<unsigned long>()) id(time_on_battery) = x["time_battery"].as<unsigned long>();
-              
-              id(state_restored) = true;
-              ESP_LOGW("mqtt_restore", "Counters restored from MQTT!");
-            }
 
 interval:
   - interval: 1s
@@ -189,18 +199,6 @@ interval:
           } else {
             id(time_on_battery) += 1;
           }
-  # Периодически обновляем внутренний статус полей (без записи во flash и без отправки в MQTT),
-  # чтобы новый скрипт web_server v3 (xr=3) сам отрисовал их в любом браузере
-  - interval: 5s
-    then:
-      - lambda: |-
-          id(mqtt_broker_input).publish_state(id(mqtt_broker_input).state);
-          id(mqtt_user_input).publish_state(id(mqtt_user_input).state);
-          id(mqtt_pass_input).publish_state(id(mqtt_pass_input).state);
-          id(mqtt_port_input).publish_state(id(mqtt_port_input).state);
-          id(mqtt_topic_prefix_input).publish_state(id(mqtt_topic_prefix_input).state);
-          id(current_cutoff_input).publish_state(id(current_cutoff_input).state);
-          id(max_capacity_input).publish_state(id(max_capacity_input).state);
 
   # Раз в 30 секунд сохраняем бекап счетчиков на брокер (retain: true)
   - interval: 30s
@@ -211,8 +209,8 @@ interval:
           then:
             # - mqtt.publish_json:
             - mqtt.publish:
-                topic: easypower/state_backup   # Здесь lambda нормально работает, по поскольку она не работает в mqtt-on_json_message то здесь тоже применяем статику, иначе будет писать/читать в разные места
-                # topic: !lambda 'return id(g_mqtt_topic_prefix) + "/state_backup";'
+                # topic: !lambda 'return id(g_mqtt_topic_prefix) + "/" + get_mac_address() + "/state_backup";'
+                topic: !lambda 'return id(g_mqtt_topic_prefix) + "/state_backup";'
                 retain: true
                 # payload: |-
                   # root["capacity"] = id(capacity);
@@ -360,8 +358,8 @@ sensor:
                 if (id(is_calibrating) && id(power_220_in).state && id(capacity) > 5000.0) {
                   id(g_max_capacity) = id(capacity);
                   id(max_capacity_input).publish_state(id(g_max_capacity));
-                  global_preferences->sync(); // Пишем во Flash ровно 1 раз!
-                  id(is_calibrating) = false; // Сразу сбрасываем флаг
+                  global_preferences->sync(); 
+                  id(is_calibrating) = false; 
                   ESP_LOGW("ups_cal", "Calibration done! New Max Capacity: %.1f mWh", id(g_max_capacity));
                 }
                 return;
