@@ -396,6 +396,7 @@ sensor:
                       root["work_time"] = id(work_time);
                       root["time_mains"] = id(time_on_mains);
                       root["time_battery"] = id(time_on_battery);
+                      root["max_capacity"] = id(g_max_capacity);
     power:
       name: "INA219 Power"
       id: ina_power

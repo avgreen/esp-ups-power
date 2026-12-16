@@ -4,3 +4,6 @@
 /.esphome/
 /secrets.yaml
 /*.bak
+/config.py
+__pycache__/
+ups_state.json
